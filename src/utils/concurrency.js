@@ -174,6 +174,86 @@ export async function fetchNextPartCode({
 }
 
 /**
+ * Fetch the Set of all used XL-xxxxx numeric suffixes across the entire 'customers' table (paginated >1,000 rows).
+ * Used to detect deleted/missing customer ID gaps and avoid multi-user collisions.
+ */
+export async function fetchExistingCustomerNums({
+  localCustomers = [],
+  triedIds = new Set(),
+} = {}) {
+  const existingNums = new Set();
+  const prefix = 'XL-';
+
+  const addCustId = (rawId) => {
+    if (!rawId) return;
+    const str = String(rawId).trim().toUpperCase();
+    if (!str.startsWith(prefix)) return;
+    const suffix = str.slice(prefix.length);
+    if (/^\d+$/.test(suffix)) {
+      const n = parseInt(suffix, 10);
+      if (!isNaN(n) && n > 0) existingNums.add(n);
+    }
+  };
+
+  let liveQuerySucceeded = false;
+  try {
+    const PAGE_SIZE = 1000;
+    let from = 0;
+    let hasMore = true;
+    let pageOk = true;
+    while (hasMore) {
+      const { data, error } = await supabase
+        .from('customers')
+        .select('id')
+        .ilike('id', `${prefix}%`)
+        .order('id', { ascending: true })
+        .range(from, from + PAGE_SIZE - 1);
+
+      if (error) {
+        console.warn('[Concurrency] Live customer ID fetch error:', error);
+        pageOk = false;
+        break;
+      }
+      if (data && data.length > 0) {
+        data.forEach((row) => addCustId(row?.id));
+        if (data.length < PAGE_SIZE) hasMore = false;
+        else from += PAGE_SIZE;
+      } else {
+        hasMore = false;
+      }
+    }
+    if (pageOk) liveQuerySucceeded = true;
+  } catch (err) {
+    console.warn('[Concurrency] Live customer ID fetch exception:', err);
+  }
+
+  if (!liveQuerySucceeded && Array.isArray(localCustomers)) {
+    localCustomers.forEach((c) => addCustId(c?.id || c));
+  }
+  if (triedIds) {
+    triedIds.forEach((id) => addCustId(id));
+  }
+
+  return existingNums;
+}
+
+/**
+ * Live gap-filling customer ID generator for 'customers' table (XL-00001 .. XL-xxxxx).
+ * Checks for deleted/missing XL- IDs first and fills the lowest available gap; otherwise uses max + 1.
+ */
+export async function fetchNextCustomerId({
+  localCustomers = [],
+  triedIds = new Set(),
+} = {}) {
+  const existingNums = await fetchExistingCustomerNums({ localCustomers, triedIds });
+  let targetNum = 1;
+  while (existingNums.has(targetNum)) {
+    targetNum++;
+  }
+  return `XL-${String(targetNum).padStart(5, '0')}`;
+}
+
+/**
  * Insert a record into Supabase with automatic ID collision resolution.
  * If 7-8 machines insert at the exact same millisecond and a duplicate key (23505) occurs,
  * this automatically re-fetches the next available ID and retries up to maxRetries times.

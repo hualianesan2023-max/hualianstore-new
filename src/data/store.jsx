@@ -5,6 +5,8 @@ import {
   insertWithUniqueIdRetry,
   adjustProductStockAtomic,
   getThaiYearMonth,
+  fetchNextCustomerId,
+  isUniqueConstraintError,
 } from '../utils/concurrency';
 import { cleanupExpiredQuotations } from '../utils/quotationCleanup';
 
@@ -423,7 +425,12 @@ function storeReducer(state, action) {
             ),
           };
         }
-        return { ...state, customers: [...state.customers, customerWithFields] };
+        return {
+          ...state,
+          customers: [...state.customers, customerWithFields].sort((a, b) =>
+            String(a.id || '').localeCompare(String(b.id || ''))
+          ),
+        };
       }
 
     case ACTIONS.ADD_CUSTOMERS_BULK:
@@ -450,7 +457,12 @@ function storeReducer(state, action) {
           };
           existingMap.set(c.id, customerWithFields);
         });
-        return { ...state, customers: Array.from(existingMap.values()) };
+        return {
+          ...state,
+          customers: Array.from(existingMap.values()).sort((a, b) =>
+            String(a.id || '').localeCompare(String(b.id || ''))
+          ),
+        };
       }
 
     case ACTIONS.UPDATE_CUSTOMER:
@@ -699,7 +711,7 @@ export async function fetchAllCustomersFromDB() {
 
       if (error) {
         console.warn('[Customers] Fetch page error:', error);
-        break;
+        return from > 0 ? null : all;
       }
       if (data && data.length > 0) {
         all.push(...data);
@@ -713,7 +725,7 @@ export async function fetchAllCustomersFromDB() {
       }
     } catch (e) {
       console.warn('[Customers] Exception fetching customers page:', e);
-      break;
+      return from > 0 ? null : all;
     }
   }
   return all;
@@ -2198,6 +2210,7 @@ export function StoreProvider({ children }) {
           pad: 5,
           column: 'id',
           initialId: c.id,
+          customNextIdFn: ({ triedIds }) => fetchNextCustomerId({ triedIds }),
           buildRow: (candidateId) => ({
             id: candidateId,
             name: c.name,
@@ -2226,16 +2239,41 @@ export function StoreProvider({ children }) {
         if (list.length > 0) {
           const chunkSize = 50;
           for (let i = 0; i < list.length; i += chunkSize) {
-            const chunk = list.slice(i, i + chunkSize).map(c => ({
+            const rawSlice = list.slice(i, i + chunkSize);
+            const chunk = rawSlice.map(c => ({
               id: c.id,
               name: c.name,
               phone: c.phone || '',
               address: c.address || '',
               tax_id: c.taxId || ''
             }));
-            const { error } = await supabase.from('customers').upsert(chunk, { onConflict: 'id' });
+            const { error } = await supabase.from('customers').insert(chunk);
             if (error) {
-              console.error('Bulk upsert customers error:', error);
+              if (isUniqueConstraintError(error)) {
+                // Concurrent collision during bulk import: insert row-by-row using gap-filling retry
+                for (const item of rawSlice) {
+                  const { success: rowOk, id: assignedId } = await insertWithUniqueIdRetry({
+                    table: 'customers',
+                    prefix: 'XL-',
+                    pad: 5,
+                    column: 'id',
+                    initialId: item.id,
+                    customNextIdFn: ({ triedIds }) => fetchNextCustomerId({ triedIds }),
+                    buildRow: (candidateId) => ({
+                      id: candidateId,
+                      name: item.name,
+                      phone: item.phone || '',
+                      address: item.address || '',
+                      tax_id: item.taxId || '',
+                    }),
+                  });
+                  if (rowOk && assignedId) {
+                    dispatch({ type: ACTIONS.ADD_CUSTOMER, payload: { ...item, id: assignedId } });
+                  }
+                }
+              } else {
+                console.error('Bulk insert customers error:', error);
+              }
             }
           }
         }

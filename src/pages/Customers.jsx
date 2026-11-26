@@ -1,9 +1,9 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { useStore } from '../data/store';
-import { supabase } from '../data/supabaseClient';
 import './Customers.css';
 import { showAlert, showConfirm } from '../utils/alerts';
+import { fetchNextCustomerId, fetchExistingCustomerNums } from '../utils/concurrency';
 
 const Customers = () => {
   const { state, dispatch, refreshSales } = useStore();
@@ -80,48 +80,26 @@ const Customers = () => {
 
   const totalPages = Math.ceil(filteredCustomers.length / itemsPerPage);
 
+  // Keep current page within valid bounds when concurrent users delete items
+  useEffect(() => {
+    if (totalPages > 0 && currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [totalPages, currentPage]);
+
   const paginatedCustomers = useMemo(() => {
     const startIndex = (currentPage - 1) * itemsPerPage;
     return filteredCustomers.slice(startIndex, startIndex + itemsPerPage);
   }, [filteredCustomers, currentPage]);
 
-  const generateCustomerId = async (customersList, offset = 0) => {
-    const prefix = 'XL-';
-    let maxNum = 0;
-    try {
-      const { data } = await supabase
-        .from('customers')
-        .select('id')
-        .ilike('id', `${prefix}%`)
-        .order('id', { ascending: false })
-        .limit(20);
-      if (data && data.length > 0) {
-        data.forEach((c) => {
-          const num = parseInt(String(c.id).slice(prefix.length), 10);
-          if (!isNaN(num) && num > maxNum) maxNum = num;
-        });
-      }
-    } catch (e) {
-      console.warn('Live max customer id check error:', e);
-    }
-
-    (customersList || []).forEach((c) => {
-      if (c.id && String(c.id).toUpperCase().startsWith(prefix)) {
-        const numPartStr = String(c.id).slice(prefix.length);
-        const numPart = parseInt(numPartStr, 10);
-        if (!isNaN(numPart) && numPart > maxNum) {
-          maxNum = numPart;
-        }
-      }
-    });
-    const nextNum = maxNum + 1 + offset;
-    return `${prefix}${String(nextNum).padStart(5, '0')}`;
+  const generateCustomerId = async (customersList) => {
+    return fetchNextCustomerId({ localCustomers: customersList });
   };
 
   // Open Modal for Add
   const handleOpenAdd = async () => {
     setCurrentCustomer(null);
-    const candidateId = await generateCustomerId(customers);
+    const candidateId = await fetchNextCustomerId({ localCustomers: customers });
     setForm({
       id: candidateId,
       name: '',
@@ -306,32 +284,30 @@ const Customers = () => {
     setIsImporting(true);
 
     try {
-      // Re-verify live max XL- customer ID from Supabase right before bulk insert
+      // Fetch ALL existing XL- sequence numbers across Supabase (paginated >1,000 rows) to fill deleted ID gaps first
       const prefix = 'XL-';
-      let liveMaxNum = 0;
-      const { data: liveCusts } = await supabase
-        .from('customers')
-        .select('id')
-        .ilike('id', `${prefix}%`)
-        .order('id', { ascending: false })
-        .limit(300);
-      (liveCusts || customers || []).forEach((c) => {
-        if (c.id && String(c.id).toUpperCase().startsWith(prefix)) {
-          const n = parseInt(String(c.id).slice(prefix.length), 10);
-          if (!isNaN(n) && n > liveMaxNum) liveMaxNum = n;
-        }
-      });
-      const existingIdSet = new Set((liveCusts || customers || []).map((c) => String(c.id).toUpperCase()));
+      const existingNums = await fetchExistingCustomerNums({ localCustomers: customers });
+      const existingIdSet = new Set(
+        Array.from(existingNums).map((n) => `${prefix}${String(n).padStart(5, '0')}`)
+      );
 
-      let nextOffset = 0;
+      let nextCandidateNum = 1;
       const safeImportList = previewList.map((item) => {
         let cid = item.id ? String(item.id).trim() : '';
         if (!cid || existingIdSet.has(cid.toUpperCase())) {
-          nextOffset++;
-          cid = `${prefix}${String(liveMaxNum + nextOffset).padStart(5, '0')}`;
+          while (existingNums.has(nextCandidateNum)) {
+            nextCandidateNum++;
+          }
+          cid = `${prefix}${String(nextCandidateNum).padStart(5, '0')}`;
+          existingNums.add(nextCandidateNum);
           existingIdSet.add(cid.toUpperCase());
         } else {
           existingIdSet.add(cid.toUpperCase());
+          const m = cid.toUpperCase().match(/^XL-(\d+)$/);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (!isNaN(n) && n > 0) existingNums.add(n);
+          }
         }
         return { ...item, id: cid };
       });
