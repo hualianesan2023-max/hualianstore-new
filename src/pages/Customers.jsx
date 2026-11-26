@@ -16,63 +16,15 @@ const Customers = () => {
   const [toastMessage, setToastMessage] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const itemsPerPage = 25;
 
-  // Sync from Supabase on mount
+  // Sync from Supabase on mount (store.jsx handles realtime subscription to 'customers' cleanly via internal reducer)
   useEffect(() => {
     if (refreshSales) {
       refreshSales();
     }
   }, [refreshSales]);
-
-  // Realtime subscription for Supabase customers table
-  useEffect(() => {
-    if (!supabase || typeof supabase.channel !== 'function') return;
-
-    const channel = supabase
-      .channel('customers_page_realtime')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'customers' },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const row = payload.new;
-            dispatch({
-              type: 'ADD_CUSTOMER',
-              payload: {
-                id: row.id,
-                name: row.name,
-                phone: row.phone || '-',
-                address: row.address || '-',
-                taxId: row.tax_id || '-',
-              }
-            });
-          } else if (payload.eventType === 'UPDATE') {
-            const row = payload.new;
-            dispatch({
-              type: 'UPDATE_CUSTOMER',
-              payload: {
-                id: row.id,
-                name: row.name,
-                phone: row.phone || '-',
-                address: row.address || '-',
-                taxId: row.tax_id || '-',
-              }
-            });
-          } else if (payload.eventType === 'DELETE') {
-            const delId = payload.old?.id || payload.old?.ID;
-            if (delId) {
-              dispatch({ type: 'DELETE_CUSTOMER', payload: delId });
-            }
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [dispatch]);
 
   const handleSyncNow = async () => {
     setIsSyncing(true);
@@ -406,37 +358,43 @@ const Customers = () => {
   // Handle Submit Form
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmitting) return;
 
     if (!form.name.trim() || !form.phone.trim()) {
       showAlert('กรุณากรอกชื่อและเบอร์โทรศัพท์', '', 'warning');
       return;
     }
 
-    if (currentCustomer) {
-      // Edit mode
-      await dispatch({
-        type: 'UPDATE_CUSTOMER',
-        payload: {
-          id: currentCustomer.id,
+    setIsSubmitting(true);
+    try {
+      if (currentCustomer) {
+        // Edit mode
+        await dispatch({
+          type: 'UPDATE_CUSTOMER',
+          payload: {
+            id: currentCustomer.id,
+            ...form,
+          },
+        });
+        showToast(`💾 อัปเดตข้อมูลลูกค้า ${currentCustomer.id} ลง Supabase เรียบร้อยแล้ว`);
+      } else {
+        // Add mode
+        const newId = form.id || (await generateCustomerId(customers));
+        const newPayload = {
+          id: newId,
           ...form,
-        },
-      });
-      showToast(`💾 อัปเดตข้อมูลลูกค้า ${currentCustomer.id} ลง Supabase เรียบร้อยแล้ว`);
-    } else {
-      // Add mode
-      const newId = form.id || (await generateCustomerId(customers));
-      const newPayload = {
-        id: newId,
-        ...form,
-      };
-      await dispatch({
-        type: 'ADD_CUSTOMER',
-        payload: newPayload,
-      });
-      showToast(`👤 เพิ่มลูกค้าใหม่ (${newPayload.id}) ลง Supabase เรียบร้อยแล้ว`);
-    }
+        };
+        await dispatch({
+          type: 'ADD_CUSTOMER',
+          payload: newPayload,
+        });
+        showToast(`👤 เพิ่มลูกค้าใหม่ (${newPayload.id}) ลง Supabase เรียบร้อยแล้ว`);
+      }
 
-    setShowModal(false);
+      setShowModal(false);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // Handle Delete
@@ -708,11 +666,11 @@ const Customers = () => {
               </div>
 
               <div className="modal-footer">
-                <button type="button" className="btn btn-secondary" onClick={() => setShowModal(false)}>
+                <button type="button" className="btn btn-secondary" onClick={() => setShowModal(false)} disabled={isSubmitting}>
                   ยกเลิก
                 </button>
-                <button type="submit" className="btn btn-primary">
-                  💾 บันทึกข้อมูล
+                <button type="submit" className="btn btn-primary" disabled={isSubmitting}>
+                  {isSubmitting ? '⏳ กำลังบันทึก...' : '💾 บันทึกข้อมูล'}
                 </button>
               </div>
             </form>
